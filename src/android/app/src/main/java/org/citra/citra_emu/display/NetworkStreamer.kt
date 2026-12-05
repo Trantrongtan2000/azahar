@@ -57,7 +57,7 @@ class NetworkStreamer(private val context: Context) {
         private const val JPEG_QUALITY_DEFAULT = 55
         private const val JPEG_QUALITY_MIN = 35
         private const val JPEG_QUALITY_MAX = 65
-        private const val MAX_IN_FLIGHT = 2
+        private const val MAX_IN_FLIGHT = 3
         private const val ACK_TIMEOUT_MS = 8000L
 
         private const val FRAME_MAGIC_0 = 0xAA
@@ -157,7 +157,7 @@ class NetworkStreamer(private val context: Context) {
             readerThread = thread
             val handler = Handler(thread.looper)
 
-            val reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 3)
             reader.setOnImageAvailableListener({ r -> onImageAvailable(r, generation) }, handler)
             imageReader = reader
 
@@ -489,11 +489,17 @@ class NetworkStreamer(private val context: Context) {
     private fun sendFrame(socket: Socket, jpegBytes: ByteArray) {
         if (socket.isClosed) return
         try {
-            val out = DataOutputStream(socket.getOutputStream())
-            out.writeByte(FRAME_MAGIC_0)
-            out.writeByte(FRAME_MAGIC_1)
-            out.writeInt(jpegBytes.size)
-            out.write(jpegBytes)
+            val len = jpegBytes.size
+            val packet = ByteArray(6 + len)
+            packet[0] = FRAME_MAGIC_0.toByte()
+            packet[1] = FRAME_MAGIC_1.toByte()
+            packet[2] = ((len ushr 24) and 0xFF).toByte()
+            packet[3] = ((len ushr 16) and 0xFF).toByte()
+            packet[4] = ((len ushr 8) and 0xFF).toByte()
+            packet[5] = (len and 0xFF).toByte()
+            System.arraycopy(jpegBytes, 0, packet, 6, len)
+            val out = socket.getOutputStream()
+            out.write(packet)
             out.flush()
         } catch (_: Exception) {
             try {
