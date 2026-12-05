@@ -497,6 +497,16 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Defaults to 0.
 )") DECLARE_KEY(init_ticks_override) BOOST_HANA_STRING(R"(
 
+# Battery state source: 0 = System (default), 1 = Manual
+)") DECLARE_KEY(battery_state_source) BOOST_HANA_STRING(R"(
+
+# Whether the emulated battery is charging when battery_state_source is Manual
+# 0: Off, 1 (default): On
+)") DECLARE_KEY(battery_charging) BOOST_HANA_STRING(R"(
+
+# Manual battery level (0..4) when battery_state_source is Manual
+)") DECLARE_KEY(battery_level) BOOST_HANA_STRING(R"(
+
 # Number of steps per hour reported by the pedometer. Range from 0 to 65,535.
 # Defaults to 0.
 )") DECLARE_KEY(steps_per_hour) BOOST_HANA_STRING(R"(
