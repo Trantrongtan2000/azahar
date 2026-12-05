@@ -218,6 +218,16 @@ object NativeLibrary {
     external fun updateFramebuffer(isPortrait: Boolean)
 
     /**
+     * Applies the temporary secondary-screen layout used by the ES3C28P stream.
+     * This updates only these runtime settings and does not reload config.ini.
+     */
+    external fun setNetworkStreamSecondaryDisplayLayout(
+        layout: Int,
+        aspectRatio: Int,
+        isPortrait: Boolean
+    )
+
+    /**
      * Swaps the top and bottom screens.
      */
     external fun swapScreens(swapScreens: Boolean, rotation: Int)

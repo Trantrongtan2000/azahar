@@ -150,8 +150,11 @@ class NetworkStreamer(private val context: Context) {
                 true
             )
             CitraSettings.activeSettings.setByCurrentState(IntSetting.ASPECT_RATIO, 0)
-            NativeLibrary.reloadSettings()
-            NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
+            NativeLibrary.setNetworkStreamSecondaryDisplayLayout(
+                SecondaryDisplayLayout.BOTTOM_SCREEN.int,
+                0,
+                NativeLibrary.isPortraitMode()
+            )
 
             val thread = HandlerThread("AzaharStream-JPEG").apply { start() }
             readerThread = thread
@@ -254,7 +257,11 @@ class NetworkStreamer(private val context: Context) {
             )
             settingsSnapshotValid = false
             try {
-                NativeLibrary.reloadSettings()
+                NativeLibrary.setNetworkStreamSecondaryDisplayLayout(
+                    previousSecondaryLayout,
+                    previousAspectRatio,
+                    NativeLibrary.isPortraitMode()
+                )
             } catch (_: Exception) {
             }
         }

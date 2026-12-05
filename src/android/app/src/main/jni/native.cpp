@@ -585,6 +585,23 @@ void Java_org_citra_citra_1emu_NativeLibrary_updateFramebuffer([[maybe_unused]] 
     }
 }
 
+void Java_org_citra_citra_1emu_NativeLibrary_setNetworkStreamSecondaryDisplayLayout(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jint layout, jint aspect_ratio,
+    jboolean is_portrait_mode) {
+    // Do not call reloadSettings() here: it reloads config.ini and overwrites runtime settings.
+    Settings::values.secondary_display_layout =
+        static_cast<Settings::SecondaryDisplayLayout>(layout);
+    Settings::values.aspect_ratio = static_cast<Settings::AspectRatio>(aspect_ratio);
+
+    auto& system = Core::System::GetInstance();
+    if (system.IsPoweredOn()) {
+        system.GPU().Renderer().UpdateCurrentFramebufferLayout(is_portrait_mode);
+    }
+
+    LOG_INFO(Frontend, "Network stream secondary layout={}, aspect_ratio={}", layout,
+             aspect_ratio);
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_swapScreens([[maybe_unused]] JNIEnv* env,
                                                          [[maybe_unused]] jobject obj,
                                                          jboolean swap_screens, jint rotation) {
