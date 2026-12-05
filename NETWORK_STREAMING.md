@@ -1,64 +1,91 @@
-# Network Streaming (bottom screen to another device)
+# ES3C28P bottom-screen streaming (experimental)
 
-This fork adds an in-game menu option, **"Stream Bottom Screen to Device…"**,
-that streams the emulated 3DS bottom screen live to another Android phone on
-the same Wi-Fi network, with touch input forwarded back so the second phone
-works as a real second touchscreen.
+This fork adds an in-game menu action to stream the emulated 3DS bottom screen
+(320x240) to an ESP32-S3 receiver such as LCDWiki ES3C28P. The receiver can
+send normalized FT6336G touch coordinates back to Azahar.
 
-Companion receiver app (install on the second phone):
-https://github.com/Ufoex/azahar-viewer
+Firmware / receiver project:
+`../es3c28p-3ds-bottom`
 
-## Usage
+## Start
 
-1. Build and install this fork on the phone running the emulator.
-2. Install [Azahar Viewer](https://github.com/Ufoex/azahar-viewer) on a
-   second phone, same Wi-Fi network.
-3. Start a game, open the in-game menu, tap **"Stream Bottom Screen to
-   Device…"**.
-4. Open Azahar Viewer on the second phone — it lists any streaming Azahar
-   instance on the network automatically (via mDNS/NSD, no IP typing) — tap
-   it to connect.
-5. Touching the second phone's screen sends touch input back to the
-   emulator, same as touching the 3DS's own bottom screen.
+1. Build and install this Android fork.
+2. Flash the ES3C28P PlatformIO firmware and configure Wi-Fi credentials.
+3. Put phone and board on the same LAN (multicast DNS must be permitted).
+4. Start a game, open the in-game menu and select **Stream Bottom Screen to Device…**.
+5. The board discovers `_azahar._tcp` via mDNS and connects to TCP port 27500.
+6. Toggle the menu action again to stop streaming.
 
-Toggle the same menu entry again ("Stop Streaming Bottom Screen") to turn it
-off.
+If mDNS is blocked by the access point, set `FALLBACK_HOST` in the ESP32 firmware
+to the phone's LAN address.
 
-## How it works
+## Wire protocol (single TCP connection)
 
-- The core already renders a chosen screen layout into any `Surface` handed
-  to it via the secondary-window path (the same one used to pop the bottom
-  screen out to a real second monitor). `NetworkStreamer` hands it the input
-  `Surface` of a hardware H.264 encoder (`MediaCodec`, Surface input) instead
-  of a `SurfaceView`, so the GPU renders straight into the encoder with no
-  CPU round-trip.
-- The encoded stream is served over a small length-prefixed TCP protocol
-  (each chunk: 4-byte size, 4-byte `MediaCodec` buffer flags, payload),
-  advertised via NSD/mDNS as `_azahar._tcp.` so viewers discover it by name.
-- Touch events come back over the same socket (1 byte action + 2
-  floats normalized to `[0,1]`) and feed the existing
-  `onSecondaryTouchEvent`/`onSecondaryTouchMoved` JNI hooks.
+TCP is a byte stream; every packet is framed explicitly.
 
-Relevant files: `src/android/app/src/main/java/org/citra/citra_emu/display/NetworkStreamer.kt`.
+### Azahar -> receiver: JPEG frame
 
-## Status / limitations
+| Field | Size | Encoding |
+|---|---:|---|
+| Magic | 2 bytes | `AA 55` |
+| JPEG length | 4 bytes | unsigned, big-endian |
+| JPEG payload | length bytes | baseline JPEG, 320x240 |
 
-Personal project, not hardened for anything beyond home use on a trusted
-network:
+Frames are generated from an Android `ImageReader` attached to Azahar's secondary
+render surface, converted to a bitmap and JPEG-compressed (quality 70). Identical
+raw frames are suppressed using CRC32. This is **not** HTTP multipart MJPEG and
+not H.264; it is a custom length-prefixed JPEG-over-TCP protocol.
 
-- Single viewer at a time (a new connection replaces the previous one).
-- No authentication or encryption - anyone on the same LAN can connect and
-  see the stream / send touch input while streaming is enabled.
-- Fixed port (27500), fixed resolution (320x240, matching the 3DS bottom
-  screen's native resolution).
+### Receiver -> Azahar: ACK
 
-Two small upstream bugs were fixed along the way (separate commits, useful
-independently of this feature):
+| Field | Size | Meaning |
+|---|---:|---|
+| Opcode | 1 byte | `AC` |
 
-- `Config::Reload()` validated its omitted-settings-keys list by pointer
-  identity instead of string content, which made it assert on the very
-  first settings reload on any fresh Android install.
-- `UpdateCurrentFramebufferLayout()` clamped a secondary Android window's
-  size to the *primary* layout's minimum, inflating it and breaking
-  touch-to-framebuffer coordinate mapping for any secondary window smaller
-  than that minimum.
+Receiver sends one ACK after a frame has been decoded/displayed, or after it
+explicitly drains and drops a frame because both decode buffers are occupied.
+Sender applies best-effort backpressure (maximum two in-flight frames, 300ms
+stale-ACK reset); the receiver never overwrites a buffer currently being decoded.
+
+### Receiver -> Azahar: touch
+
+| Field | Size | Encoding |
+|---|---:|---|
+| Opcode | 1 byte | `BB` |
+| Action | 1 byte | `0=down`, `1=move`, `2=up` |
+| X | 4 bytes | IEEE-754 float, big-endian, normalized 0..1 |
+| Y | 4 bytes | IEEE-754 float, big-endian, normalized 0..1 |
+
+Coordinates map to bottom-screen pixel range 0..319 and 0..239.
+
+## Implementation
+
+- Android creates a 320x240 RGBA `ImageReader` and passes its Surface to the
+  existing secondary-window JNI surface path.
+- Android encodes frames to JPEG and serves one TCP client on port 27500.
+- ESP32-S3 uses PSRAM double buffers, JPEGDEC, LovyanGFX and SPI to the ILI9341V.
+- mDNS service type is `_azahar._tcp.`; service discovery is local-network only.
+
+## Known limitations / security
+
+- Experimental, single-client, no authentication or encryption. Use only a trusted
+  LAN; do not expose port 27500 to the Internet.
+- Wi-Fi multicast filtering can prevent automatic discovery; configure fallback IP.
+- Frame delivery is best-effort. Slow receivers can cause frames to be skipped.
+- The ESP32 receiver currently caps JPEG payloads at 128 KiB.
+- ImageReader -> CPU bitmap -> JPEG introduces CPU/memory bandwidth and latency;
+  measure before claiming a sustained FPS target.
+- Streaming is opt-in from the in-game menu and should be stopped before changing
+  external display settings.
+
+## Relevant source
+
+- Android sender: `src/android/app/src/main/java/org/citra/citra_emu/display/NetworkStreamer.kt`
+- Existing Azahar secondary surface JNI: `src/android/app/src/main/jni/native.cpp`
+- ESP32 receiver: `../es3c28p-3ds-bottom/src/main.cpp`
+
+## License note
+
+Azahar is GPLv3+ in the current upstream release. Keep notices and comply with
+GPLv3 when distributing this modified emulator. The adjacent ESP32 receiver is a
+separate project; verify its own licensing before redistributing or combining code.

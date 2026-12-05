@@ -29,8 +29,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 
 /**
- * Streams the emulated 3DS bottom screen as MJPEG (320x240) over TCP for lightweight
- * receivers such as ESP32-S3 (ES3C28P), while receiving normalized touch events back
+ * Streams the emulated 3DS bottom screen as length-prefixed JPEG frames (320x240)
+ * over TCP for lightweight receivers such as ESP32-S3 (ES3C28P), while receiving normalized touch events back
  * over the same TCP socket.
  *
  * Wire protocol:
@@ -49,7 +49,7 @@ class NetworkStreamer(private val context: Context) {
         private const val HEIGHT = 240
         private const val JPEG_QUALITY = 70
         private const val MAX_IN_FLIGHT = 2
-        private const val ACK_TIMEOUT_MS = 300L
+        private const val ACK_TIMEOUT_MS = 1000L
 
         private const val FRAME_MAGIC_0 = 0xAA
         private const val FRAME_MAGIC_1 = 0x55
@@ -64,6 +64,11 @@ class NetworkStreamer(private val context: Context) {
     private var serverThread: Thread? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var previousAspectRatio: Int = 0
+    private var previousSecondaryLayout: Int = 0
+    private var previousSecondaryEnabled: Boolean = false
+    private var settingsSnapshotValid = false
+    private var ownsSecondarySurface = false
+    private var secondaryUpdatesSuppressed = false
     private val nsdManager by lazy {
         context.applicationContext.getSystemService(Context.NSD_SERVICE) as NsdManager
     }
@@ -84,52 +89,71 @@ class NetworkStreamer(private val context: Context) {
 
     @Volatile
     private var running = false
+    @Volatile
+    private var streamGeneration = 0
 
     val isRunning: Boolean
         get() = running
 
-    /** Starts MJPEG streaming + mDNS advertising. Safe to call again after [stop]. */
+    /** Starts framed-JPEG streaming + mDNS advertising. Safe to call again after [stop]. */
+    @Synchronized
     fun start() {
         if (running) return
+        streamGeneration++
+        val generation = streamGeneration
         running = true
-        inFlight.set(0)
-        lastFrameCrc = -1L
-        lastJpeg = null
+        try {
+            inFlight.set(0)
+            lastFrameCrc = -1L
+            lastJpeg = null
 
-        IntSetting.SECONDARY_DISPLAY_LAYOUT.int = SecondaryDisplayLayout.BOTTOM_SCREEN.int
-        BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean = true
-        previousAspectRatio = IntSetting.ASPECT_RATIO.int
-        IntSetting.ASPECT_RATIO.int = 0
-        NativeLibrary.reloadSettings()
-        NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
+            // Snapshot user settings before temporarily taking over the secondary surface.
+            previousAspectRatio = IntSetting.ASPECT_RATIO.int
+            previousSecondaryLayout = IntSetting.SECONDARY_DISPLAY_LAYOUT.int
+            previousSecondaryEnabled = BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean
+            settingsSnapshotValid = true
+            IntSetting.SECONDARY_DISPLAY_LAYOUT.int = SecondaryDisplayLayout.BOTTOM_SCREEN.int
+            BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean = true
+            IntSetting.ASPECT_RATIO.int = 0
+            NativeLibrary.reloadSettings()
+            NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
 
-        val thread = HandlerThread("AzaharStream-MJPEG").apply { start() }
-        readerThread = thread
-        val handler = Handler(thread.looper)
+            val thread = HandlerThread("AzaharStream-JPEG").apply { start() }
+            readerThread = thread
+            val handler = Handler(thread.looper)
 
-        val reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 2)
-        reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
-        imageReader = reader
+            val reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 2)
+            reader.setOnImageAvailableListener({ r -> onImageAvailable(r, generation) }, handler)
+            imageReader = reader
 
-        val secondaryDisplayManager = (context as? EmulationActivity)?.secondaryDisplayManager
-        secondaryDisplayManager?.suppressUpdates = true
-        secondaryDisplayManager?.releasePresentation()
+            val secondaryDisplayManager = (context as? EmulationActivity)?.secondaryDisplayManager
+            secondaryDisplayManager?.suppressUpdates = true
+            secondaryUpdatesSuppressed = secondaryDisplayManager != null
+            secondaryDisplayManager?.releasePresentation()
 
-        NativeLibrary.secondarySurfaceChanged(reader.surface)
+            NativeLibrary.secondarySurfaceChanged(reader.surface)
+            ownsSecondarySurface = true
 
-        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        multicastLock = wifi.createMulticastLock("azahar-stream").apply {
-            setReferenceCounted(true)
-            acquire()
+            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wifi.createMulticastLock("azahar-stream").apply {
+                setReferenceCounted(true)
+                acquire()
+            }
+            registerService()
+
+            serverThread = Thread({ acceptLoop() }, "AzaharStream-Accept").apply { start() }
+        } catch (e: Exception) {
+            Log.error("NetworkStreamer: start failed: ${e.message}")
+            // Roll back settings/surface and any partially acquired resources.
+            stop()
         }
-        registerService()
-
-        serverThread = Thread({ acceptLoop() }, "AzaharStream-Accept").apply { start() }
     }
 
+    @Synchronized
     fun stop() {
         if (!running) return
         running = false
+        streamGeneration++ // invalidate any callback already queued on the ImageReader thread
 
         unregisterService()
         try {
@@ -147,10 +171,18 @@ class NetworkStreamer(private val context: Context) {
         } catch (_: Exception) {
         }
         serverThread?.interrupt()
+        serverThread = null
         serverSocket = null
         clientSocket = null
+        lastJpeg = null
 
-        NativeLibrary.secondarySurfaceDestroyed()
+        if (ownsSecondarySurface) {
+            try {
+                NativeLibrary.secondarySurfaceDestroyed()
+            } catch (_: Exception) {
+            }
+            ownsSecondarySurface = false
+        }
 
         try {
             imageReader?.setOnImageAvailableListener(null, null)
@@ -159,21 +191,36 @@ class NetworkStreamer(private val context: Context) {
         }
         imageReader = null
 
+        val oldReaderThread = readerThread
         try {
-            readerThread?.quitSafely()
+            oldReaderThread?.quitSafely()
+            if (oldReaderThread != null && Thread.currentThread() !== oldReaderThread) {
+                oldReaderThread.join(500)
+            }
         } catch (_: Exception) {
         }
         readerThread = null
 
-        IntSetting.ASPECT_RATIO.int = previousAspectRatio
-        NativeLibrary.reloadSettings()
+        if (settingsSnapshotValid) {
+            IntSetting.ASPECT_RATIO.int = previousAspectRatio
+            IntSetting.SECONDARY_DISPLAY_LAYOUT.int = previousSecondaryLayout
+            BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean = previousSecondaryEnabled
+            settingsSnapshotValid = false
+            try {
+                NativeLibrary.reloadSettings()
+            } catch (_: Exception) {
+            }
+        }
 
         val secondaryDisplayManager = (context as? EmulationActivity)?.secondaryDisplayManager
-        secondaryDisplayManager?.suppressUpdates = false
-        secondaryDisplayManager?.updateDisplay()
+        if (secondaryUpdatesSuppressed) {
+            secondaryDisplayManager?.suppressUpdates = false
+            secondaryUpdatesSuppressed = false
+            secondaryDisplayManager?.updateDisplay()
+        }
     }
 
-    private fun onImageAvailable(reader: ImageReader) {
+    private fun onImageAvailable(reader: ImageReader, generation: Int) {
         val image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
@@ -181,7 +228,7 @@ class NetworkStreamer(private val context: Context) {
         } ?: return
 
         try {
-            if (!running) return
+            if (!running || generation != streamGeneration || reader !== imageReader) return
             val socket = clientSocket ?: return
 
             val now = System.currentTimeMillis()
@@ -189,7 +236,18 @@ class NetworkStreamer(private val context: Context) {
                 if (now - lastSendTimeMs < ACK_TIMEOUT_MS) {
                     return
                 }
-                inFlight.set(0)
+                // Do not reset the counter and continue on the same TCP stream:
+                // delayed ACKs for old frames would then be mistaken for new ones.
+                // Reconnect resets protocol state and avoids unbounded stale ACK debt.
+                try {
+                    socket.close()
+                } catch (_: Exception) {
+                }
+                if (clientSocket === socket) {
+                    clientSocket = null
+                    inFlight.set(0)
+                }
+                return
             }
 
             val plane = image.planes[0]
@@ -270,18 +328,30 @@ class NetworkStreamer(private val context: Context) {
     private fun acceptLoop() {
         try {
             val server = ServerSocket(PORT)
-            serverSocket = server
+            synchronized(this) {
+                if (!running) {
+                    server.close()
+                    return
+                }
+                serverSocket = server
+            }
             while (running) {
                 val socket = server.accept()
                 socket.tcpNoDelay = true
-                Log.info("NetworkStreamer: ES3C28P viewer connected from ${socket.inetAddress}")
-                try {
-                    clientSocket?.close()
-                } catch (_: Exception) {
+                synchronized(this) {
+                    if (!running) {
+                        socket.close()
+                        return
+                    }
+                    Log.info("NetworkStreamer: ES3C28P viewer connected from ${socket.inetAddress}")
+                    try {
+                        clientSocket?.close()
+                    } catch (_: Exception) {
+                    }
+                    clientSocket = socket
+                    inFlight.set(0)
+                    lastFrameCrc = -1L
                 }
-                clientSocket = socket
-                inFlight.set(0)
-                lastFrameCrc = -1L
 
                 lastJpeg?.let {
                     inFlight.incrementAndGet()
@@ -305,17 +375,17 @@ class NetworkStreamer(private val context: Context) {
         try {
             while (running && clientSocket === socket) {
                 val opcode = input.readUnsignedByte()
+                if (!running || clientSocket !== socket) return
                 when (opcode) {
                     OPCODE_ACK -> {
-                        val cur = inFlight.decrementAndGet()
-                        if (cur < 0) inFlight.set(0)
+                        inFlight.updateAndGet { current -> maxOf(0, current - 1) }
                     }
                     OPCODE_TOUCH -> {
                         val action = input.readUnsignedByte()
                         val normX = input.readFloat().coerceIn(0f, 1f)
                         val normY = input.readFloat().coerceIn(0f, 1f)
-                        val x = normX * WIDTH
-                        val y = normY * HEIGHT
+                        val x = normX * (WIDTH - 1)
+                        val y = normY * (HEIGHT - 1)
                         when (action) {
                             0 -> NativeLibrary.onSecondaryTouchEvent(x, y, true)
                             1 -> NativeLibrary.onSecondaryTouchMoved(x, y)
