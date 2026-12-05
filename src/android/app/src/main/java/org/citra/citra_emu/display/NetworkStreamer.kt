@@ -23,7 +23,10 @@ import org.citra.citra_emu.utils.Log
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -48,11 +51,14 @@ class NetworkStreamer(private val context: Context) {
     companion object {
         private const val SERVICE_TYPE = "_azahar._tcp."
         private const val PORT = 27500
+        private const val UDP_DISCOVERY_PORT = 27501
         private const val WIDTH = 320
         private const val HEIGHT = 240
-        private const val JPEG_QUALITY = 55
+        private const val JPEG_QUALITY_DEFAULT = 55
+        private const val JPEG_QUALITY_MIN = 35
+        private const val JPEG_QUALITY_MAX = 65
         private const val MAX_IN_FLIGHT = 2
-        private const val ACK_TIMEOUT_MS = 2500L
+        private const val ACK_TIMEOUT_MS = 8000L
 
         private const val FRAME_MAGIC_0 = 0xAA
         private const val FRAME_MAGIC_1 = 0x55
@@ -65,6 +71,9 @@ class NetworkStreamer(private val context: Context) {
     private var serverSocket: ServerSocket? = null
     private var clientSocket: Socket? = null
     private var serverThread: Thread? = null
+    private var beaconThread: Thread? = null
+    @Volatile
+    private var jpegQuality: Int = JPEG_QUALITY_DEFAULT
     private var multicastLock: WifiManager.MulticastLock? = null
     private var previousAspectRatio: Int = 0
     private var previousSecondaryLayout: Int = 0
@@ -121,6 +130,7 @@ class NetworkStreamer(private val context: Context) {
         running = true
         try {
             inFlight.set(0)
+            jpegQuality = JPEG_QUALITY_DEFAULT
             lastFrameCrc = -1L
             lastJpeg = null
 
@@ -167,6 +177,7 @@ class NetworkStreamer(private val context: Context) {
             registerService()
 
             serverThread = Thread({ acceptLoop() }, "AzaharStream-Accept").apply { start() }
+            beaconThread = Thread({ beaconLoop() }, "AzaharStream-Beacon").apply { start() }
         } catch (e: Exception) {
             Log.error("NetworkStreamer: start failed: ${e.message}")
             // Roll back settings/surface and any partially acquired resources.
@@ -197,6 +208,8 @@ class NetworkStreamer(private val context: Context) {
         }
         serverThread?.interrupt()
         serverThread = null
+        beaconThread?.interrupt()
+        beaconThread = null
         serverSocket = null
         clientSocket = null
         lastJpeg = null
@@ -313,7 +326,7 @@ class NetworkStreamer(private val context: Context) {
             frameBitmap.copyPixelsFromBuffer(frameByteBuffer)
 
             jpegOut.reset()
-            frameBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOut)
+            frameBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegOut)
             val jpegBytes = jpegOut.toByteArray()
             lastJpeg = jpegBytes
 
@@ -356,6 +369,39 @@ class NetworkStreamer(private val context: Context) {
         try {
             nsdManager.unregisterService(listener)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun beaconLoop() {
+        val payload = "AZAHAR:$PORT".toByteArray(Charsets.UTF_8)
+        var udp: DatagramSocket? = null
+        try {
+            udp = DatagramSocket().apply { broadcast = true }
+            val globalBcast = InetAddress.getByName("255.255.255.255")
+            while (running) {
+                try {
+                    udp.send(DatagramPacket(payload, payload.size, globalBcast, UDP_DISCOVERY_PORT))
+                    NetworkInterface.getNetworkInterfaces()?.toList()
+                        ?.filter { it.isUp && !it.isLoopback }
+                        ?.flatMap { it.interfaceAddresses }
+                        ?.mapNotNull { it.broadcast }
+                        ?.forEach { bcast ->
+                            try {
+                                udp.send(DatagramPacket(payload, payload.size, bcast, UDP_DISCOVERY_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                } catch (_: Exception) {
+                }
+                Thread.sleep(1000L)
+            }
+        } catch (_: InterruptedException) {
+        } catch (_: Exception) {
+        } finally {
+            try {
+                udp?.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -413,6 +459,12 @@ class NetworkStreamer(private val context: Context) {
                 when (opcode) {
                     OPCODE_ACK -> {
                         inFlight.updateAndGet { current -> maxOf(0, current - 1) }
+                        val rttMs = System.currentTimeMillis() - lastSendTimeMs
+                        if (rttMs > 180L) {
+                            jpegQuality = maxOf(JPEG_QUALITY_MIN, jpegQuality - 5)
+                        } else if (rttMs < 70L) {
+                            jpegQuality = minOf(JPEG_QUALITY_MAX, jpegQuality + 2)
+                        }
                     }
                     OPCODE_TOUCH -> {
                         val action = input.readUnsignedByte()
