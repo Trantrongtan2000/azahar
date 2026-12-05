@@ -17,6 +17,7 @@ import android.os.HandlerThread
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.activities.EmulationActivity
 import org.citra.citra_emu.features.settings.model.BooleanSetting
+import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.utils.Log
 import java.io.ByteArrayOutputStream
@@ -108,13 +109,21 @@ class NetworkStreamer(private val context: Context) {
             lastJpeg = null
 
             // Snapshot user settings before temporarily taking over the secondary surface.
-            previousAspectRatio = IntSetting.ASPECT_RATIO.int
-            previousSecondaryLayout = IntSetting.SECONDARY_DISPLAY_LAYOUT.int
-            previousSecondaryEnabled = BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean
+            previousAspectRatio = CitraSettings.activeSettings.get(IntSetting.ASPECT_RATIO)
+            previousSecondaryLayout =
+                CitraSettings.activeSettings.get(IntSetting.SECONDARY_DISPLAY_LAYOUT)
+            previousSecondaryEnabled =
+                CitraSettings.activeSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
             settingsSnapshotValid = true
-            IntSetting.SECONDARY_DISPLAY_LAYOUT.int = SecondaryDisplayLayout.BOTTOM_SCREEN.int
-            BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean = true
-            IntSetting.ASPECT_RATIO.int = 0
+            CitraSettings.activeSettings.setByCurrentState(
+                IntSetting.SECONDARY_DISPLAY_LAYOUT,
+                SecondaryDisplayLayout.BOTTOM_SCREEN.int
+            )
+            CitraSettings.activeSettings.setByCurrentState(
+                BooleanSetting.ENABLE_SECONDARY_DISPLAY,
+                true
+            )
+            CitraSettings.activeSettings.setByCurrentState(IntSetting.ASPECT_RATIO, 0)
             NativeLibrary.reloadSettings()
             NativeLibrary.updateFramebuffer(NativeLibrary.isPortraitMode())
 
@@ -202,9 +211,18 @@ class NetworkStreamer(private val context: Context) {
         readerThread = null
 
         if (settingsSnapshotValid) {
-            IntSetting.ASPECT_RATIO.int = previousAspectRatio
-            IntSetting.SECONDARY_DISPLAY_LAYOUT.int = previousSecondaryLayout
-            BooleanSetting.ENABLE_SECONDARY_DISPLAY.boolean = previousSecondaryEnabled
+            CitraSettings.activeSettings.setByCurrentState(
+                IntSetting.ASPECT_RATIO,
+                previousAspectRatio
+            )
+            CitraSettings.activeSettings.setByCurrentState(
+                IntSetting.SECONDARY_DISPLAY_LAYOUT,
+                previousSecondaryLayout
+            )
+            CitraSettings.activeSettings.setByCurrentState(
+                BooleanSetting.ENABLE_SECONDARY_DISPLAY,
+                previousSecondaryEnabled
+            )
             settingsSnapshotValid = false
             try {
                 NativeLibrary.reloadSettings()
