@@ -23,6 +23,8 @@ import org.citra.citra_emu.utils.Log
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -48,9 +50,9 @@ class NetworkStreamer(private val context: Context) {
         private const val PORT = 27500
         private const val WIDTH = 320
         private const val HEIGHT = 240
-        private const val JPEG_QUALITY = 70
+        private const val JPEG_QUALITY = 55
         private const val MAX_IN_FLIGHT = 2
-        private const val ACK_TIMEOUT_MS = 1000L
+        private const val ACK_TIMEOUT_MS = 2500L
 
         private const val FRAME_MAGIC_0 = 0xAA
         private const val FRAME_MAGIC_1 = 0x55
@@ -95,6 +97,20 @@ class NetworkStreamer(private val context: Context) {
 
     val isRunning: Boolean
         get() = running
+
+    /** Returns local LAN IPv4:port string for fixed-IP clients such as ES3C28P. */
+    fun getLocalEndpoint(): String {
+        val ip = try {
+            NetworkInterface.getNetworkInterfaces()?.toList()
+                ?.filter { it.isUp && !it.isLoopback }
+                ?.flatMap { it.inetAddresses.toList() }
+                ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                ?.hostAddress
+        } catch (_: Exception) {
+            null
+        }
+        return if (ip != null) "$ip:$PORT" else "port $PORT"
+    }
 
     /** Starts framed-JPEG streaming + mDNS advertising. Safe to call again after [stop]. */
     @Synchronized

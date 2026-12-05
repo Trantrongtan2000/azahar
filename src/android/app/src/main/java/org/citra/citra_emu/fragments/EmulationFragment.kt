@@ -369,13 +369,11 @@ class EmulationFragment :
                         it.title = resources.getString(R.string.emulation_network_stream_start)
                     } else {
                         streamer.start()
-                        it.title = resources.getString(R.string.emulation_network_stream_stop)
+                        val endpoint = streamer.getLocalEndpoint()
+                        it.title = "${resources.getString(R.string.emulation_network_stream_stop)} ($endpoint)"
                         Toast.makeText(
                             context,
-                            resources.getString(
-                                R.string.emulation_network_stream_toast,
-                                Build.MODEL
-                            ),
+                            "Streaming bottom screen on $endpoint (${Build.MODEL})",
                             Toast.LENGTH_LONG
                         ).show()
                     }
